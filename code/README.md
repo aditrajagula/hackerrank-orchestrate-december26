@@ -14,8 +14,9 @@ pip install -r code/requirements.txt
 
 ```bash
 export GEMINI_API_KEY="your_api_key_here"
-# Optional overrides:
-# export LLM_MODEL="gemini-2.5-flash"
+# Optional overrides (default Gemini model is gemini-3.5-flash-lite):
+# export LLM_MODEL="gemini-3.5-flash-lite"
+# export LLM_RPM="15"
 # Or OpenAI-compatible endpoint:
 # export OPENAI_API_KEY="your_api_key_here"
 # export OPENAI_BASE_URL="https://api.openai.com/v1"
@@ -30,9 +31,16 @@ python3 code/main.py
 ```
 
 Useful options:
-- `--resume`: Resume from completed per-case traces in `code/traces/`.
-- `--workers 6`: Control concurrent worker threads.
+- `--resume`: Resume from completed per-case traces in `code/traces/`. Delete `code/traces/` first when the code changed, otherwise old traces are reused as-is.
+- `--workers 2 --rpm 15`: Concurrency and requests-per-minute pacing (use small values on free-tier keys).
+- `--model <name>` / `LLM_MODEL`: Pick the model. On daily-quota exhaustion the client fails over through `LLM_FALLBACK_MODELS` (default `gemini-3.5-flash-lite,gemini-3.1-flash-lite-preview,gemini-3-flash-preview`); the model that served each call is recorded in the trace and `usage_report.md` lists every model used.
+- `--dataset-dir <path>`: Point at the dataset when `code/` is extracted somewhere without a sibling `dataset/` folder.
 - `--input dataset/sample_marketing_requests.csv --output sample_pred.csv`: Run against the 37 sample requests.
+- `--offline-fallback`: Debug only. Skips the LLM and writes the deterministic baseline; the evaluator marks such rows FAIL because they are not agent runs. Never use it for the submitted `output.csv`.
+
+## Packaging
+
+`python package_code_zip.py` (repo root) builds `code.zip` from `code/` without `.env`, caches, or bytecode, keeps `code/traces/` and `code/evaluation/*.md`, and refuses to run if a key-like string is found.
 
 ## Architecture & Methodology
 

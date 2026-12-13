@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 # Ensure sibling modules in `code/` resolve cleanly regardless of cwd
 CODE_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CODE_DIR.parent
+REPO_ROOT = CODE_DIR if (CODE_DIR / "dataset").exists() else CODE_DIR.parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
@@ -68,9 +68,15 @@ def parse_args() -> argparse.Namespace:
         default=str(CODE_DIR / "traces"),
         help="Directory to write per-case agent traces (default: code/traces/).",
     )
-    parser.add_argument("--provider", default=None, choices=["gemini", "openai"], help="Optional LLM provider override.")
+    parser.add_argument(
+        "--provider",
+        default=None,
+        choices=["gemini", "openai", "groq", "openrouter", "deepseek", "cerebras"],
+        help="Optional primary LLM provider override (auto-rotates through all configured keys in .env on quota limits).",
+    )
     parser.add_argument("--model", default=None, help="Optional LLM model identifier override.")
-    parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4).")
+    parser.add_argument("--workers", type=int, default=2, help="Parallel worker threads (default: 2).")
+    parser.add_argument("--rpm", type=int, default=None, help="Optional requests-per-minute pacing limit (or set LLM_RPM).")
     parser.add_argument("--limit", type=int, default=None, help="Optional limit on number of rows to run.")
     parser.add_argument("--resume", action="store_true", help="Reuse existing completed traces in --traces-dir.")
     parser.add_argument(
@@ -98,7 +104,7 @@ def main() -> int:
         requests_list = requests_list[: args.limit]
 
     store = DatasetStore(dataset_dir=args.dataset_dir, cache_path=CODE_DIR / ".cache" / "media_cache.json")
-    llm = LLMClient(provider=args.provider, model=args.model)
+    llm = LLMClient(provider=args.provider, model=args.model, rpm_limit=args.rpm)
     usage = UsageTracker()
 
     if not llm.is_configured and not args.offline_fallback:
@@ -128,7 +134,12 @@ def main() -> int:
         if args.resume and trace_file.exists():
             try:
                 tr = json.loads(trace_file.read_text(encoding="utf-8"))
-                if "final_row" in tr and tr["final_row"].get("case_id") == cid:
+                if (
+                    "final_row" in tr
+                    and tr["final_row"].get("case_id") == cid
+                    and tr.get("mode") == "llm_agent"
+                    and not tr.get("parse_error")
+                ):
                     rows_by_id[cid] = tr["final_row"]
                     traces_by_id[cid] = tr
                     continue
@@ -138,25 +149,34 @@ def main() -> int:
 
     print(
         f"Running CampaignAgent on {len(pending_requests)}/{len(requests_list)} requests "
-        f"(provider={llm.provider}, model={llm.model}, workers={args.workers})..."
+        f"(active={llm.provider}/{llm.model}, failover_slots={len(getattr(llm, 'slots', []))}, workers={args.workers})..."
     )
 
     completed = len(rows_by_id)
     total = len(requests_list)
+    errors: List[str] = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         future_map = {pool.submit(agent.solve_case, req): req["case_id"] for req in pending_requests}
         for fut in as_completed(future_map):
             cid = future_map[fut]
-            row, tr = fut.result()
-            rows_by_id[cid] = row
-            traces_by_id[cid] = tr
-            completed += 1
-            if completed % 25 == 0 or completed == total:
+            try:
+                row, tr = fut.result()
+                rows_by_id[cid] = row
+                traces_by_id[cid] = tr
+                completed += 1
+                if completed % 10 == 0 or completed == total:
+                    write_output_csv(output_path, ordered_ids, rows_by_id)
+                    print(f"  Progress: {completed}/{total} cases saved to {output_path.name}")
+            except Exception as exc:
+                errors.append(f"{cid}: {exc}")
                 write_output_csv(output_path, ordered_ids, rows_by_id)
-                print(f"  Progress: {completed}/{total} cases saved to {output_path.name}")
+                print(f"  ERROR on {cid}: {exc}", file=sys.stderr)
 
     write_output_csv(output_path, ordered_ids, rows_by_id)
-    print(f"Wrote {len(rows_by_id)} rows to {output_path}")
+    print(f"Wrote {len(rows_by_id)}/{total} rows to {output_path}")
+    if errors:
+        print(f"Encountered {len(errors)} failed case(s). Re-run with --resume to complete remaining cases.", file=sys.stderr)
+        return 1
 
     if not args.skip_eval:
         from evaluation.main import run_evaluation

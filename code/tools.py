@@ -24,8 +24,15 @@ CAMPAIGN_ID_RE = re.compile(r"`(campaign_\d+)`")
 
 def _fmt_ms_range(start_ms: int, end_ms: int) -> str:
     def _to_mmss(ms: int) -> str:
-        sec = max(0, int(round(ms / 1000.0)))
-        return f"{sec // 60:02d}:{sec % 60:02d}"
+        ms_clamped = max(0, int(ms))
+        mins = ms_clamped // 60000
+        rem_ms = ms_clamped % 60000
+        whole_s = rem_ms // 1000
+        sub_ms = rem_ms % 1000
+        if sub_ms == 0:
+            return f"{mins:02d}:{whole_s:02d}"
+        frac = f"{sub_ms / 1000.0:.3f}"[1:].rstrip("0")
+        return f"{mins:02d}:{whole_s:02d}{frac}"
 
     return f"{_to_mmss(start_ms)}–{_to_mmss(end_ms)}"
 
@@ -37,6 +44,7 @@ class DatasetStore:
         self.dataset_dir = Path(dataset_dir)
         self.cache_path = Path(cache_path)
         self._cache_lock = threading.Lock()
+        self._media_inflight_locks: Dict[str, threading.Lock] = {}
         self.media_cache: Dict[str, Dict[str, Any]] = self._load_media_cache()
 
         self.briefs_by_campaign: Dict[str, Dict[str, str]] = self._load_briefs()
@@ -257,6 +265,60 @@ class DatasetStore:
         """Return all ads (client campaign + peer) registered under `campaign_id`."""
         return sorted(self.ads_by_campaign.get(campaign_id, []), key=lambda a: (a["ad_source"], a["ad_id"]))
 
+    def get_valid_source_index(self, request: Dict[str, Any]) -> tuple[set[str], set[str]]:
+        """Return `(valid_as_of_ids, future_leaked_ids)` for verifying `evidence_refs_json` citations."""
+        cid = request["case_id"]
+        camp_id = request["campaign_id"]
+        as_of = request["as_of"]
+
+        valid: set[str] = {cid, camp_id}
+        future: set[str] = set()
+
+        brief = self.briefs_by_campaign.get(camp_id)
+        if brief:
+            valid.add(brief["brief_file"])
+            valid.add(Path(brief["brief_file"]).name)
+
+        for ad in self.ads_by_campaign.get(camp_id, []):
+            valid.add(ad["ad_id"])
+            if ad.get("media_path"):
+                valid.add(ad["media_path"])
+
+        for sc in self.scopes_by_case.get(cid, []):
+            sid = sc["scope_id"]
+            valid.add(sid)
+            for d in self.deliveries_by_scope.get(sid, []):
+                did = d["delivery_id"]
+                (valid if d["delivery_date"] <= as_of else future).add(did)
+                for o in self.outcomes_by_delivery.get(did, []):
+                    (valid if o["reported_on"] <= as_of else future).add(o["report_id"])
+                for s in self.secondary_by_delivery.get(did, []):
+                    (valid if s["reported_on"] <= as_of else future).add(s["report_id"])
+                for ab in self.ab_by_delivery.get(did, []):
+                    (valid if ab["reported_on"] <= as_of else future).add(ab["comparison_id"])
+                    (valid if ab["reported_on"] <= as_of else future).add(ab["arm_id"])
+                for seg in self.video_segments_by_delivery.get(did, []):
+                    (valid if seg["reported_on"] <= as_of else future).add(seg["segment_report_id"])
+            for (lim_sid, _), lims in self.limits_by_scope_ad.items():
+                if lim_sid == sid:
+                    for lim in lims:
+                        (valid if lim["reported_on"] <= as_of else future).add(lim["limit_id"])
+
+        for ad in self.ads_by_campaign.get(camp_id, []):
+            if ad.get("ad_source") == "peer":
+                for d in self.deliveries_by_ad.get(ad["ad_id"], []):
+                    did = d["delivery_id"]
+                    valid.add(d["scope_id"])
+                    (valid if d["delivery_date"] <= as_of else future).add(did)
+                    for o in self.outcomes_by_delivery.get(did, []):
+                        (valid if o["reported_on"] <= as_of else future).add(o["report_id"])
+                    for s in self.secondary_by_delivery.get(did, []):
+                        (valid if s["reported_on"] <= as_of else future).add(s["report_id"])
+                    for seg in self.video_segments_by_delivery.get(did, []):
+                        (valid if seg["reported_on"] <= as_of else future).add(seg["segment_report_id"])
+
+        return valid, (future - valid)
+
     def inspect_creative_media(
         self,
         ad_id: str,
@@ -331,20 +393,29 @@ class DatasetStore:
                 pass
         result["file_metadata"] = file_meta
 
-        cached = self.media_cache.get(media_rel)
-        if cached:
-            result["multimodal_analysis"] = cached
-            result["cache_hit"] = True
-            return result
+        with self._cache_lock:
+            cached = self.media_cache.get(media_rel)
+            if cached:
+                result["multimodal_analysis"] = cached
+                result["cache_hit"] = True
+                return result
+            key_lock = self._media_inflight_locks.setdefault(media_rel, threading.Lock())
 
         if multimodal_analyzer is not None:
-            analysis = multimodal_analyzer(full_path, file_meta["mime_type"], ad)
-            if analysis and not analysis.get("error"):
+            with key_lock:
                 with self._cache_lock:
-                    self.media_cache[media_rel] = analysis
-                self.save_media_cache()
-            result["multimodal_analysis"] = analysis
-            result["cache_hit"] = False
+                    cached = self.media_cache.get(media_rel)
+                if cached:
+                    result["multimodal_analysis"] = cached
+                    result["cache_hit"] = True
+                    return result
+                analysis = multimodal_analyzer(full_path, file_meta["mime_type"], ad)
+                if analysis and not analysis.get("error"):
+                    with self._cache_lock:
+                        self.media_cache[media_rel] = analysis
+                    self.save_media_cache()
+                result["multimodal_analysis"] = analysis
+                result["cache_hit"] = False
 
         return result
 
@@ -401,12 +472,28 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "simulate_budget_allocation",
         "description": (
-            "Run the deterministic Dual-Cap Fractional Knapsack / LP allocator with optional prompt-specific "
-            "constraints (e.g. excluding an ad/scope, reserving budget, or prioritizing specific scopes)."
+            "Run the deterministic budget allocator. Supports standard divisible 'fractional' allocation (Dual-Cap Water-Filling / LP) "
+            "as well as 'single_block' reservation mode ('at most one complete block / no partial blocks / full-budget alternative' "
+            "with floored projected outcomes) and per-ad signed unit contribution values (`per_ad_unit_value_usd`)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "booking_mode": {
+                    "type": "string",
+                    "enum": ["fractional", "single_block"],
+                    "description": (
+                        "Use 'fractional' (default) for divisible multi-placement allocation, or 'single_block' when the "
+                        "client allows at most one complete block/reservation (no partial blocks)."
+                    ),
+                },
+                "per_ad_unit_value_usd": {
+                    "type": "object",
+                    "description": (
+                        "Optional mapping of ad_id -> signed contribution/value in USD per qualifying outcome "
+                        "(e.g. {'ad_09': 22, 'ad_11': 25} or from ad_limits.reason) when unit value differs by ad."
+                    ),
+                },
                 "excluded_ad_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -434,7 +521,8 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "name": "check_test_feasibility",
         "description": (
             "Deterministically calculate proposed A/B test total cost (arms + one-time fees), compare against "
-            "available unallocated rollout budget (fits_budget), and check delivery + reporting days against a deadline (fits_deadline)."
+            "available unallocated rollout budget (fits_budget), and optionally check sample-pool / daily-assignment "
+            "delivery + reporting days against an EXPLICIT test-result review deadline (fits_deadline)."
         ),
         "parameters": {
             "type": "object",
@@ -446,10 +534,29 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "type": "number",
                     "description": "Unallocated budget left after rollout allocations in USD.",
                 },
-                "start_date": {"type": "string", "description": "ISO date YYYY-MM-DD when the test can start (optional)."},
-                "delivery_days": {"type": "integer", "description": "Days required to deliver the test impressions (optional)."},
-                "reporting_days": {"type": "integer", "description": "Days required for primary/secondary window to settle (optional)."},
-                "result_deadline": {"type": "string", "description": "ISO date YYYY-MM-DD by which test results are needed (optional)."},
+                "required_people_per_arm": {
+                    "type": "integer",
+                    "description": "Optional required unique participants/sample size per arm if specified in notes.",
+                },
+                "available_people_per_arm": {
+                    "type": "integer",
+                    "description": "Optional available eligible pool per arm if specified in notes.",
+                },
+                "daily_assignable_per_arm": {
+                    "type": "integer",
+                    "description": "Optional max participants assignable per arm per day (used to compute delivery_days = ceil(required/daily)).",
+                },
+                "start_date": {"type": "string", "description": "ISO date YYYY-MM-DD when the test can start (day zero, optional)."},
+                "delivery_days": {"type": "integer", "description": "Full days required to deliver the test (optional if daily_assignable_per_arm given)."},
+                "reporting_days": {"type": "integer", "description": "Full review/reporting days after delivery to settle (optional)."},
+                "result_deadline": {
+                    "type": "string",
+                    "description": (
+                        "ISO date YYYY-MM-DD ONLY when the question explicitly names a review/settlement date for the "
+                        "future test result. NEVER pass the CSV rollout decision_deadline here unless the prompt explicitly asks "
+                        "whether the test result can settle by that date."
+                    ),
+                },
             },
             "required": ["arm_cost_usd", "available_for_test_usd"],
         },

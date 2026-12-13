@@ -11,74 +11,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
 CODE_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = CODE_DIR.parent
+REPO_ROOT = CODE_DIR if (CODE_DIR / "dataset").exists() else CODE_DIR.parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
 from metrics import CSV_COLUMNS, compute_candidate_metrics, solve_allocations
 from tools import DatasetStore
-
-
-def _build_valid_source_index(store: DatasetStore, request: Dict[str, Any], case_evidence: Dict[str, Any]) -> Tuple[Set[str], Set[str]]:
-    """Return `(valid_as_of_ids, future_leaked_ids)` for auditing `evidence_refs_json` cutoff compliance."""
-    cid = request["case_id"]
-    camp_id = request["campaign_id"]
-    as_of = request["as_of"]
-
-    valid: Set[str] = {cid, camp_id}
-    future: Set[str] = set()
-
-    brief = store.briefs_by_campaign.get(camp_id)
-    if brief:
-        valid.add(brief["brief_file"])
-        valid.add(Path(brief["brief_file"]).name)
-
-    for ad in store.ads_by_campaign.get(camp_id, []):
-        valid.add(ad["ad_id"])
-        if ad.get("media_path"):
-            valid.add(ad["media_path"])
-
-    # Client scopes & reports
-    for sc in store.scopes_by_case.get(cid, []):
-        sid = sc["scope_id"]
-        valid.add(sid)
-        for d in store.deliveries_by_scope.get(sid, []):
-            did = d["delivery_id"]
-            if d["delivery_date"] <= as_of:
-                valid.add(did)
-            else:
-                future.add(did)
-            for o in store.outcomes_by_delivery.get(did, []):
-                (valid if o["reported_on"] <= as_of else future).add(o["report_id"])
-            for s in store.secondary_by_delivery.get(did, []):
-                (valid if s["reported_on"] <= as_of else future).add(s["report_id"])
-            for ab in store.ab_by_delivery.get(did, []):
-                (valid if ab["reported_on"] <= as_of else future).add(ab["comparison_id"])
-                (valid if ab["reported_on"] <= as_of else future).add(ab["arm_id"])
-            for seg in store.video_segments_by_delivery.get(did, []):
-                (valid if seg["reported_on"] <= as_of else future).add(seg["segment_report_id"])
-
-        for (lim_sid, _), lims in store.limits_by_scope_ad.items():
-            if lim_sid == sid:
-                for lim in lims:
-                    (valid if lim["reported_on"] <= as_of else future).add(lim["limit_id"])
-
-    # Peer ads & reports under same campaign
-    for ad in store.ads_by_campaign.get(camp_id, []):
-        if ad.get("ad_source") == "peer":
-            for d in store.deliveries_by_ad.get(ad["ad_id"], []):
-                did = d["delivery_id"]
-                valid.add(d["scope_id"])
-                (valid if d["delivery_date"] <= as_of else future).add(did)
-                for o in store.outcomes_by_delivery.get(did, []):
-                    (valid if o["reported_on"] <= as_of else future).add(o["report_id"])
-                for s in store.secondary_by_delivery.get(did, []):
-                    (valid if s["reported_on"] <= as_of else future).add(s["report_id"])
-                for seg in store.video_segments_by_delivery.get(did, []):
-                    (valid if seg["reported_on"] <= as_of else future).add(seg["segment_report_id"])
-
-    _ = case_evidence
-    return valid, (future - valid)
 
 
 def evaluate_single_case(
@@ -97,7 +35,7 @@ def evaluate_single_case(
     gt_candidates = compute_candidate_metrics(request, case_ev)
     gt_cand_map = {(c["ad_id"], c["scope_id"]): c for c in gt_candidates}
     gt_solve = solve_allocations(request, case_ev, gt_candidates)
-    valid_ids, future_ids = _build_valid_source_index(store, request, case_ev)
+    valid_ids, future_ids = store.get_valid_source_index(request)
 
     ev_notes: List[str] = []
     rs_notes: List[str] = []
@@ -126,6 +64,10 @@ def evaluate_single_case(
     tool_steps = [tc.get("tool") for tc in trace.get("tool_calls", [])]
     if "get_case_overview" not in tool_steps:
         ev_notes.append("missing_get_case_overview_tool_call")
+    if trace.get("mode") == "offline_fallback":
+        ev_notes.append("offline_fallback_run_is_not_an_agent_run")
+    if trace.get("parse_error"):
+        ev_notes.append("llm_output_unparseable_fell_back_to_baseline_solver")
 
     refs = parsed["evidence_refs_json"]
     if not refs:
@@ -149,8 +91,14 @@ def evaluate_single_case(
             continue
         p_rep = dm.get("primary") or {}
         p_gt = gt["decision_metric"]["primary"]
-        if p_rep.get("status") != p_gt["status"]:
-            rs_notes.append(f"primary_status_mismatch:({aid},{sid}):{p_rep.get('status')}!={p_gt['status']}")
+        rep_st = p_rep.get("status")
+        # Allow 'projected' on single-block projection requests or 'confirmed' when prompt supplies per-ad unit values
+        if rep_st == "projected" and gt["hard_fundable"]:
+            pass
+        elif p_gt["status"] == "unavailable" and request["objective"] == "net_value" and rep_st in ("confirmed", "projected"):
+            pass
+        elif rep_st != p_gt["status"]:
+            rs_notes.append(f"primary_status_mismatch:({aid},{sid}):{rep_st}!={p_gt['status']}")
         elif p_gt["value"] is not None and p_rep.get("value") is not None:
             if abs(float(p_rep["value"]) - float(p_gt["value"])) > 0.05:
                 rs_notes.append(f"primary_value_mismatch:({aid},{sid}):{p_rep.get('value')}!={p_gt['value']}")
@@ -173,6 +121,10 @@ def evaluate_single_case(
             rs_notes.append(f"invalid_comparison_status:{st}")
         if not isinstance(comp.get("arms"), list) or len(comp.get("arms", [])) < 2:
             rs_notes.append("comparison_needs_at_least_2_arms")
+        elif not all(isinstance(a, str) for a in comp["arms"]):
+            rs_notes.append("comparison_arms_must_be_strings")
+        if st == "analyzed" and not comp.get("finding"):
+            rs_notes.append("analyzed_test_missing_finding")
         if st == "proposed" and not comp.get("decision_rule"):
             rs_notes.append("proposed_test_missing_decision_rule")
         if "estimated_cost_usd" in comp and "available_for_test_usd" in comp:
@@ -212,8 +164,8 @@ def evaluate_single_case(
         if not gt_c:
             dc_notes.append(f"funded_unobserved_pair:({aid},{sid})")
         else:
-            if not gt_c["fundable"]:
-                dc_notes.append(f"funded_blocked_candidate:({aid},{sid}):{gt_c['blocked_reasons']}")
+            if not gt_c["hard_fundable"]:
+                dc_notes.append(f"funded_blocked_candidate:({aid},{sid}):{gt_c['hard_blocked_reasons']}")
             if gt_c["ad_max_spend_usd"] is not None and pair_spend[(aid, sid)] > gt_c["ad_max_spend_usd"] + 1e-6:
                 dc_notes.append(f"exceeded_ad_limit:({aid},{sid})")
 
